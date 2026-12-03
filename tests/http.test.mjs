@@ -1457,6 +1457,164 @@ test("absent or unusable CODE-only results never complete", async (t) => {
     assert.ok(result.reason);
   }
 });
+test("a wait held to a commit completes only for the head the review is pinned to", async (t) => {
+  const pinned = "a".repeat(40);
+  let body = { ...review(), head_commit_sha: pinned };
+  const fixture = await server(t, (_, response) => json(response, 200, body));
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const matched = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: pinned,
+  });
+  assert.equal(matched.status, "COMPLETED");
+  assert.equal(matched.reason, null);
+  assert.deepEqual(matched.gaps, []);
+  const upper = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: pinned.toUpperCase(),
+  });
+  assert.equal(upper.status, "COMPLETED");
+  const sha256 = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: "a".repeat(64),
+  });
+  assert.equal(sha256.status, "INCOMPLETE");
+  assert.deepEqual(sha256.gaps.at(-1).reasonCodes, ["HEAD_COMMIT_MISMATCH"]);
+  // Without the option the wait is unchanged, whatever head the review names.
+  body = { ...review(), head_commit_sha: "c".repeat(40) };
+  const unheld = await client.waitForReview(orgId, reviewId);
+  assert.equal(unheld.status, "COMPLETED");
+  assert.deepEqual(unheld.gaps, []);
+});
+
+test("a wait held to a commit never completes for another head and ends on the read that names it", async (t) => {
+  const other = "c".repeat(40);
+  let body = { ...review("RUNNING"), head_commit_sha: other };
+  const fixture = await server(t, (_, response) => json(response, 200, body));
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const running = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: "a".repeat(40),
+    timeoutMs: 30_000,
+  });
+  // The pinned head cannot change, so the wait does not poll a running review.
+  assert.equal(fixture.calls.length, 1);
+  assert.equal(running.status, "INCOMPLETE");
+  assert.equal(running.reason, "the review is pinned to another head commit");
+  assert.equal(running.review.head_commit_sha, other);
+  assert.deepEqual(running.gaps.at(-1), {
+    assessmentId: "",
+    status: "UNKNOWN",
+    incompletenessKind: null,
+    reasonCodes: ["HEAD_COMMIT_MISMATCH"],
+    releaseEvidenceGap: null,
+    checks: [],
+  });
+  // The review's own status does not rescue a result for another commit.
+  for (const status of ["COMPLETED", "INCOMPLETE", "FAILED", "STOPPED"]) {
+    body = { ...review(status), head_commit_sha: other };
+    const result = await client.waitForReview(orgId, reviewId, {
+      headCommitSha: "a".repeat(40),
+    });
+    assert.equal(result.status, "INCOMPLETE");
+    assert.deepEqual(result.gaps.at(-1).reasonCodes, ["HEAD_COMMIT_MISMATCH"]);
+  }
+});
+
+test("a settled review that names no head is not completed for a named commit", async (t) => {
+  const fixture = await server(t, (_, response) =>
+    json(response, 200, review()),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const result = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: "a".repeat(40),
+  });
+  assert.equal(result.status, "INCOMPLETE");
+  assert.equal(result.reason, "the review names no head commit");
+  assert.deepEqual(result.gaps.at(-1).reasonCodes, ["HEAD_COMMIT_UNAVAILABLE"]);
+  // A failed review keeps its status and still records that no head matches.
+  const failed = await server(t, (_, response) =>
+    json(response, 200, review("FAILED")),
+  );
+  const failedClient = new ProoflineClient({
+    baseUrl: failed.baseUrl,
+    token,
+  });
+  const failedResult = await failedClient.waitForReview(orgId, reviewId, {
+    headCommitSha: "a".repeat(40),
+  });
+  assert.equal(failedResult.status, "FAILED");
+  assert.deepEqual(failedResult.gaps.at(-1).reasonCodes, [
+    "HEAD_COMMIT_UNAVAILABLE",
+  ]);
+  // Without a named commit the same review still completes.
+  assert.equal(
+    (await client.waitForReview(orgId, reviewId)).status,
+    "COMPLETED",
+  );
+});
+
+test("a head commit must be a full SHA before any request", async (t) => {
+  const fixture = await server(t, (_, response) =>
+    json(response, 200, review()),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  for (const headCommitSha of [
+    "",
+    "main",
+    "a".repeat(7),
+    "a".repeat(39),
+    "a".repeat(41),
+    "a".repeat(63),
+    `${"a".repeat(39)}g`,
+    ` ${"a".repeat(40)}`,
+    null,
+    42,
+  ]) {
+    await assert.rejects(
+      client.waitForReview(orgId, reviewId, { headCommitSha }),
+      {
+        name: "TypeError",
+        message: /headCommitSha must be a full 40 or 64 character/,
+      },
+    );
+  }
+  assert.equal(fixture.calls.length, 0);
+});
+
+test("a wait held to a commit still times out with the retained review", async (t) => {
+  const pinned = "a".repeat(40);
+  const fixture = await server(t, (_, response) =>
+    json(response, 200, { ...review("RUNNING"), head_commit_sha: pinned }),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const zero = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: pinned,
+    timeoutMs: 0,
+  });
+  assert.equal(zero.status, "TIMED_OUT");
+  assert.equal(fixture.calls.length, 0);
+  const result = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: pinned,
+    timeoutMs: 80,
+  });
+  assert.equal(result.status, "TIMED_OUT");
+  assert.equal(result.review.head_commit_sha, pinned);
+  assert.ok(
+    !result.gaps.some((gap) => gap.reasonCodes[0]?.startsWith("HEAD_")),
+  );
+});
+test("a timed-out wait held to a commit keeps the timeout reason when the running review names no head", async (t) => {
+  // A running review can name no head yet; the wait polls on and then times out.
+  const fixture = await server(t, (_, response) =>
+    json(response, 200, review("RUNNING")),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const result = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: "a".repeat(40),
+    timeoutMs: 80,
+  });
+  assert.equal(result.status, "TIMED_OUT");
+  assert.equal(result.reason, "the review did not finish before timeoutMs");
+  // The missing head is still recorded as a gap, beside the timeout reason.
+  assert.deepEqual(result.gaps.at(-1).reasonCodes, ["HEAD_COMMIT_UNAVAILABLE"]);
+});
 
 test("the wait timeout includes an in-flight request and returns the retained review URL", async (t) => {
   let mode = "pending";

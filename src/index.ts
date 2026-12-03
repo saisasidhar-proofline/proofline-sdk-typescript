@@ -75,6 +75,13 @@ export interface ReviewOutcome {
 
 export interface WaitOptions {
   timeoutMs?: number;
+  /**
+   * Holds the outcome to one commit. A review pinned to another head ends the
+   * wait on the read that names it and is never `COMPLETED`; a settled review
+   * that names no head is not `COMPLETED` either. Must be a full 40 or 64
+   * character hexadecimal SHA, compared case-insensitively.
+   */
+  headCommitSha?: string;
 }
 
 export class ProoflineClient extends Operations {
@@ -220,6 +227,16 @@ export class ProoflineClient extends Operations {
     const timeout = options.timeoutMs ?? 20 * 60_000;
     if (!Number.isFinite(timeout) || timeout < 0)
       throw new TypeError("timeoutMs must be finite and nonnegative");
+    const headCommitSha = options.headCommitSha;
+    // Only a full SHA names one exact commit; a branch or an abbreviation does not.
+    if (
+      headCommitSha !== undefined &&
+      (typeof headCommitSha !== "string" ||
+        !/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(headCommitSha))
+    )
+      throw new TypeError(
+        "headCommitSha must be a full 40 or 64 character hexadecimal SHA",
+      );
     const deadline = performance.now() + timeout;
     const url = this.#transport.reviewUrl(orgId, reviewId);
     let review: Review | null = null;
@@ -231,6 +248,7 @@ export class ProoflineClient extends Operations {
           url,
           review,
           "the review did not finish before timeoutMs",
+          headCommitSha,
         );
       try {
         review = await this.#transport.request<Review>(
@@ -249,6 +267,7 @@ export class ProoflineClient extends Operations {
             url,
             review,
             "the review did not finish before timeoutMs",
+            headCommitSha,
           );
         if (
           error instanceof ProoflineError &&
@@ -260,14 +279,20 @@ export class ProoflineClient extends Operations {
             url,
             review,
             "the review did not finish before timeoutMs",
+            headCommitSha,
           );
         throw error;
       }
       validateReview(review, reviewId);
+      const head = headGap(review, headCommitSha);
+      // A pinned head does not change, so nothing this review records later
+      // can speak for the commit the caller named.
+      if (head === "HEAD_COMMIT_MISMATCH")
+        return outcome("INCOMPLETE", url, review, null, headCommitSha);
       const status = terminal(review);
       if (status !== null)
         return outcome(
-          status,
+          head !== null && status === "COMPLETED" ? "INCOMPLETE" : status,
           url,
           review,
           status === "INCOMPLETE"
@@ -277,6 +302,7 @@ export class ProoflineClient extends Operations {
                 ? "one or more assessment results are unavailable or unknown"
                 : null
             : null,
+          headCommitSha,
         );
       await sleep(
         Math.min(interval, Math.max(0, deadline - performance.now())),
@@ -500,11 +526,31 @@ function assessmentReasons(assessment: Assessment): string[] {
   return reasons;
 }
 
+const HEAD_REASONS = {
+  HEAD_COMMIT_MISMATCH: "the review is pinned to another head commit",
+  HEAD_COMMIT_UNAVAILABLE: "the review names no head commit",
+} as const;
+
+// A result is evidence only for the head the review is pinned to. A patch
+// review's head is a derived revision ID, so no commit matches it.
+function headGap(
+  review: Review,
+  headCommitSha: string | undefined,
+): keyof typeof HEAD_REASONS | null {
+  if (headCommitSha === undefined) return null;
+  const head = review.head_commit_sha;
+  if (typeof head !== "string" || !head) return "HEAD_COMMIT_UNAVAILABLE";
+  return head.toLowerCase() === headCommitSha.toLowerCase()
+    ? null
+    : "HEAD_COMMIT_MISMATCH";
+}
+
 function outcome(
   status: ReviewStatus,
   reviewUrl: string,
   review: Review | null,
   reason: string | null,
+  headCommitSha?: string,
 ): ReviewOutcome {
   const gaps: AssessmentGaps[] = (review?.assessments ?? [])
     .filter(
@@ -600,6 +646,26 @@ function outcome(
       releaseEvidenceGap: null,
       checks: [],
     });
+  }
+  const head = review && headGap(review, headCommitSha);
+  if (head) {
+    gaps.push({
+      assessmentId: "",
+      status: "UNKNOWN",
+      incompletenessKind: null,
+      reasonCodes: [head],
+      releaseEvidenceGap: null,
+      checks: [],
+    });
+    // The gap is always recorded, but it must not replace a reason that already
+    // explains the status, such as the timeout reason of a running review.
+    return {
+      status,
+      reviewUrl,
+      review,
+      gaps,
+      reason: reason ?? HEAD_REASONS[head],
+    };
   }
   return { status, reviewUrl, review, gaps, reason };
 }
