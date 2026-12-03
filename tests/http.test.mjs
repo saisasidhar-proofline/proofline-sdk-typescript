@@ -1600,6 +1600,21 @@ test("a wait held to a commit still times out with the retained review", async (
     !result.gaps.some((gap) => gap.reasonCodes[0]?.startsWith("HEAD_")),
   );
 });
+test("a timed-out wait held to a commit keeps the timeout reason when the running review names no head", async (t) => {
+  // A running review can name no head yet; the wait polls on and then times out.
+  const fixture = await server(t, (_, response) =>
+    json(response, 200, review("RUNNING")),
+  );
+  const client = new ProoflineClient({ baseUrl: fixture.baseUrl, token });
+  const result = await client.waitForReview(orgId, reviewId, {
+    headCommitSha: "a".repeat(40),
+    timeoutMs: 80,
+  });
+  assert.equal(result.status, "TIMED_OUT");
+  assert.equal(result.reason, "the review did not finish before timeoutMs");
+  // The missing head is still recorded as a gap, beside the timeout reason.
+  assert.deepEqual(result.gaps.at(-1).reasonCodes, ["HEAD_COMMIT_UNAVAILABLE"]);
+});
 
 test("the wait timeout includes an in-flight request and returns the retained review URL", async (t) => {
   let mode = "pending";

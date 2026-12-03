@@ -657,7 +657,15 @@ function outcome(
       releaseEvidenceGap: null,
       checks: [],
     });
-    return { status, reviewUrl, review, gaps, reason: HEAD_REASONS[head] };
+    // The gap is always recorded, but it must not replace a reason that already
+    // explains the status, such as the timeout reason of a running review.
+    return {
+      status,
+      reviewUrl,
+      review,
+      gaps,
+      reason: reason ?? HEAD_REASONS[head],
+    };
   }
   return { status, reviewUrl, review, gaps, reason };
 }
